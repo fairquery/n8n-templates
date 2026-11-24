@@ -1,0 +1,344 @@
+{
+  "name": "Monitor websites for SEO and AI-crawler regressions with Apify and Slack",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Weekly SEO and AI-crawler regression alerts\n\nFor site owners, marketers and agencies who want to know when a deploy quietly breaks SEO basics or starts blocking AI crawlers such as GPTBot and ClaudeBot.\n\n### How it works\n1. Every Monday it audits your list of sites in one Apify run: title, meta description, canonical, H1, Open Graph, structured data, robots.txt rules for AI bots, sitemap and llms.txt.\n2. Each site gets an SEO score and an AI-readiness score from 0 to 100.\n3. Scores are stored in workflow static data and compared with the previous run.\n4. Slack only hears about regressions: a lower score, a new SEO issue, a newly blocked AI crawler, a missing llms.txt or a site that failed to load.\n\n### Setup\n1. In n8n create a **Bearer Auth** credential with your Apify API token (Apify Console > Settings > API & Integrations) and select it in the Apify HTTP Request node. Never paste the token into the node itself.\n2. Edit the URL list in 'Sites to watch'.\n3. Connect Slack and pick a channel.\n4. Activate. n8n saves static data only on production runs, so manual test runs always look like a first run.\n\n### Cost\nApify: $0.0015 per site per run. Ten sites weekly is about $0.07 a month. Error rows are never charged.\n\n### Customization\n- Run it daily for important landing pages.\n- Send the report by email instead of Slack.",
+        "height": 795,
+        "width": 560
+      },
+      "id": "08065d36-4349-5ccb-9025-b4ea163e3400",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "0d479556-676f-5ad7-8a73-ecd6d0cb6dce",
+      "name": "Every Monday 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "a37b6247-79df-5dfd-934b-7287ada77fb8",
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Your own sites or landing pages. One Apify run audits them all, 3 in parallel.\nconst urls = ['example.com', 'example.org'];\nreturn [{ json: { maxCostPerRunUsd: 0.5, apifyInput: { urls, checkRobots: true, checkSitemap: true, checkLlmsTxt: true, respectRobotsTxt: true } } }];"
+      },
+      "id": "b75834b2-70df-59e3-ad1a-c3c5e9a65c3e",
+      "name": "Sites to watch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/fairquery~website-tech-seo-ai-readiness/run-sync-get-dataset-items",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "json"
+            },
+            {
+              "name": "timeout",
+              "value": "280"
+            },
+            {
+              "name": "maxTotalChargeUsd",
+              "value": "={{ $json.maxCostPerRunUsd || 1 }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.apifyInput) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "7898e101-0339-553e-9512-dfc5792df423",
+      "name": "Audit sites on Apify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        520,
+        400
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'Site audit failed: ' + ($json.error && $json.error.message ? $json.error.message : JSON.stringify($json.error || $json)) }}"
+      },
+      "id": "2bdaf920-95df-5ccd-8cf8-be628c1b29a9",
+      "name": "Stop: Apify call failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        780,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json);\nconst store = $getWorkflowStaticData('global'); // saved between production (active) runs only\nconst prev = store.sites || {};\nconst now = {};\nconst alerts = [];\nfor (const r of rows) {\n  if (r.type === 'error') { alerts.push({ site: r.input, change: `audit failed: ${r.code}` }); continue; }\n  if (r.type !== 'site') continue;\n  const cur = {\n    seo: r.seo_score, ai: r.ai_readiness_score, llms: !!r.llms_txt_found,\n    issues: (r.seo_issues || []).map(i => i.code),\n    blocked: Object.entries(r.ai_bots || {}).filter(([, v]) => v === 'blocked').map(([k]) => k),\n  };\n  now[r.domain] = cur;\n  const p = prev[r.domain];\n  if (!p) continue; // first run: baseline only\n  if (cur.seo < p.seo) alerts.push({ site: r.domain, change: `SEO score ${p.seo} -> ${cur.seo}` });\n  if (cur.ai < p.ai) alerts.push({ site: r.domain, change: `AI-readiness ${p.ai} -> ${cur.ai}` });\n  if (p.llms && !cur.llms) alerts.push({ site: r.domain, change: 'llms.txt disappeared' });\n  const newIssues = cur.issues.filter(c => !p.issues.includes(c));\n  if (newIssues.length) alerts.push({ site: r.domain, change: `new SEO issues: ${newIssues.join(', ')}` });\n  const newBlocked = cur.blocked.filter(b => !p.blocked.includes(b));\n  if (newBlocked.length) alerts.push({ site: r.domain, change: `now blocking: ${newBlocked.join(', ')}` });\n}\nstore.sites = { ...prev, ...now };\nreturn [{ json: {\n  checked: Object.keys(now).length,\n  alert: alerts.length > 0,\n  alerts,\n  text: `SEO / AI-crawler changes on ${alerts.length} check(s):\\n` + alerts.map(a => `• ${a.site}: ${a.change}`).join('\\n'),\n} }];"
+      },
+      "id": "e04953d6-952a-5149-9419-f4abed73e7eb",
+      "name": "Compare with last run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "16999f83-5f96-5f12-9489-fa180cd2c01e",
+              "leftValue": "={{ $json.alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "76b92744-d245-5fa9-8507-97663ec1efb6",
+      "name": "Any regressions?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1040,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "text": "={{ $json.text }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "id": "261e03ad-52ed-57ea-b3ad-a42cd2ce2e1d",
+      "name": "Post regressions to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        1300,
+        300
+      ],
+      "webhookId": "e6a38628-3bfd-5442-bf0f-ad08e52bbeb1"
+    },
+    {
+      "parameters": {},
+      "id": "91ace178-7c7b-5d98-b852-cc67a86cfdd7",
+      "name": "No regressions",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Sites\nEdit the URL list. Runs Mondays at 08:00 UTC (change in Workflow settings).",
+        "height": 540,
+        "width": 480,
+        "color": 7
+      },
+      "id": "f0151d0f-bd55-516a-bcac-03c94b7c64f4",
+      "name": "Section 1: 1. Sites",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Audit on Apify\nrobots.txt, sitemap, llms.txt, meta tags and AI-bot rules over plain HTTP.",
+        "height": 520,
+        "width": 480,
+        "color": 7
+      },
+      "id": "826c0e06-4b30-5319-810b-e5aa5c8e33ae",
+      "name": "Section 2: 2. Audit on Apify",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        460,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Compare and alert\nOnly changes for the worse reach Slack. The first run is a baseline.",
+        "height": 540,
+        "width": 740,
+        "color": 7
+      },
+      "id": "4c35bb8c-44dc-5764-9bca-ea2f5c444cb8",
+      "name": "Section 3: 3. Compare and alert",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        720,
+        140
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Every Monday 08:00": {
+      "main": [
+        [
+          {
+            "node": "Sites to watch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Sites to watch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sites to watch": {
+      "main": [
+        [
+          {
+            "node": "Audit sites on Apify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit sites on Apify": {
+      "main": [
+        [
+          {
+            "node": "Compare with last run",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop: Apify call failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare with last run": {
+      "main": [
+        [
+          {
+            "node": "Any regressions?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any regressions?": {
+      "main": [
+        [
+          {
+            "node": "Post regressions to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No regressions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  },
+  "versionId": "17f70f03-e254-5f35-baf4-c80222637d75",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

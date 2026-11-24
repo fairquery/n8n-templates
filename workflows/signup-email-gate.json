@@ -1,0 +1,395 @@
+{
+  "name": "Block disposable and mistyped signup emails with a webhook and Apify",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Block disposable, mistyped and high-risk emails at signup\n\nFor SaaS, newsletter and waitlist owners who want fewer fake signups and bounces without sending verification emails or SMTP probing.\n\n### How it works\n1. Your backend POSTs {\"email\": \"...\"} to the webhook before saving a signup.\n2. The email is checked on Apify for syntax, DNS/MX, disposable providers and their shared mail servers, typos such as gamil.com, new domains and a 0-100 risk score.\n3. Invalid, disposable, mistyped and high-risk addresses get a 422 with a user-facing message such as \"Did you mean jane@gmail.com?\".\n4. Everything else gets a 200. If the check itself fails, the signup is allowed (fail open).\n\n### Setup\n1. Create a Header Auth credential for the webhook and call it from your backend, not from the browser.\n2. In n8n create a **Bearer Auth** credential with your Apify API token (Apify Console > Settings > API & Integrations) and select it in the Apify HTTP Request node. Never paste the token into the node itself.\n3. Activate and point your signup handler at the production URL.\n4. Optional: send \"b2b\": true to reject free webmail.\n\n### Cost\nApify: $0.00079 per email checked plus a $0.00005 start fee. 10,000 signups cost about $8.40. Error rows are never charged.\n\n### Customization\n- Accept risk_level high but tag it in your CRM instead of rejecting.\n- Connect a CRM or welcome email after 'Respond 200 accepted'.",
+        "height": 837,
+        "width": 560
+      },
+      "id": "cebfb07e-d292-562a-81aa-24c7352aee1d",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "signup-email-check",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "f4a5ad93-580d-5d94-a24a-4f5f2be35339",
+      "name": "Signup webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        400
+      ],
+      "webhookId": "fc5163c3-ec3e-547d-b773-9d39b75f1eb6"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || {};\nconst email = String(body.email || '').trim();\nconst b2b = body.b2b === true; // B2B forms: treat free webmail (gmail.com, outlook.com...) as a reject\nreturn [{ json: {\n  valid: email.includes('@') && email.length <= 254,\n  email,\n  b2b,\n  maxCostPerRunUsd: 0.01,\n  apifyInput: { emails: [email], allowFreeProviders: !b2b, allowRoleAccounts: true, allowDisposable: false, checkDns: true, checkSpfDmarc: false, checkDomainAge: true },\n} }];"
+      },
+      "id": "52a12fd9-0816-59fa-ba7b-afd1d351e18a",
+      "name": "Read email and policy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4badb659-e1af-58c1-9c37-528e3c4aad40",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a8a837ba-37c7-5c47-876b-37149ffebb21",
+      "name": "Looks like an email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        520,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { accept: false, message: 'Please enter your email address.' } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "bf9ab8bf-5dbf-5a5e-8fac-f67c056697b1",
+      "name": "Respond 400 missing email",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        780,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/fairquery~email-validator-mx-disposable/run-sync-get-dataset-items",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "json"
+            },
+            {
+              "name": "timeout",
+              "value": "60"
+            },
+            {
+              "name": "maxTotalChargeUsd",
+              "value": "={{ $json.maxCostPerRunUsd || 1 }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.apifyInput) }}",
+        "options": {
+          "timeout": 80000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "d6485ab0-ce07-58cd-b51f-78b21899b8a1",
+      "name": "Validate email on Apify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        780,
+        400
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { accept: true, verdict: 'unknown', message: 'ok', degraded: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "623238cb-1580-56a7-b131-fed70481653d",
+      "name": "Respond 200 fail open",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1040,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $input.first().json;\nconst rows = Array.isArray(res.body) ? res.body : [];\nconst r = rows.find(x => x.type === 'email') || {};\nconst req = $('Read email and policy').first().json;\nconst reasons = r.reasons || [];\nconst messages = {\n  INVALID_SYNTAX: 'That does not look like a valid email address.',\n  DOMAIN_NOT_FOUND: 'That email domain does not exist.',\n  NULL_MX: 'That domain does not accept email.',\n  NO_MAIL_SERVER: 'That domain has no mail server.',\n  DISPOSABLE_DOMAIN: 'Please use a permanent email address, not a temporary inbox.',\n  FREE_PROVIDER: 'Please use your work email address.',\n};\nlet accept;\nif (!r.verdict || r.verdict === 'unknown') accept = true;                       // DNS lookup failed: fail open\nelse if (r.verdict === 'invalid' || r.did_you_mean) accept = false;\nelse if (reasons.includes('DISPOSABLE_DOMAIN') || r.disposable_infrastructure) accept = false;\nelse if (req.b2b && reasons.includes('FREE_PROVIDER')) accept = false;\nelse accept = r.risk_level !== 'high';\nconst message = accept ? 'ok'\n  : r.did_you_mean ? `Did you mean ${r.did_you_mean}?`\n  : messages[reasons.find(c => messages[c] && (c !== 'FREE_PROVIDER' || req.b2b))] || 'Please use a different email address.';\nreturn [{ json: { accept, email: r.email || req.email, verdict: r.verdict || 'unknown', risk_score: r.risk_score ?? null, risk_level: r.risk_level || null, reasons, did_you_mean: r.did_you_mean || null, message } }];"
+      },
+      "id": "ec7e6730-3301-55d0-b09c-530c36f23430",
+      "name": "Decide accept or reject",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "df7eaea5-ec6d-5262-849f-5110e38b9a2f",
+              "leftValue": "={{ $json.accept }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "42891988-618d-51d6-80bb-cd2f15ec186e",
+      "name": "Accepted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1300,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "0e0af314-bf9f-5ae0-9ea1-ca8c05780c44",
+      "name": "Respond 200 accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1560,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "c1559f72-48c3-5235-a0c9-e4be83b339de",
+      "name": "Respond 422 with reason",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1560,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Receive\nYour signup backend POSTs {\"email\"} with the header credential.",
+        "height": 560,
+        "width": 1000,
+        "color": 7
+      },
+      "id": "45880383-97ae-5ae9-baa1-52e59fdee4ec",
+      "name": "Section 1: 1. Receive",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Check on Apify\nDNS/MX, disposable, typo, domain age and risk score. If Apify is unreachable the signup is allowed.",
+        "height": 560,
+        "width": 480,
+        "color": 7
+      },
+      "id": "0f347a32-90c2-52fc-a428-b812a4042f5d",
+      "name": "Section 2: 2. Check on Apify",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        720,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Decide and answer\n200 to accept, 422 with a message your form can show.",
+        "height": 540,
+        "width": 740,
+        "color": 7
+      },
+      "id": "3d205ad6-d76c-584b-b211-3f4193849481",
+      "name": "Section 3: 3. Decide and answer",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        980,
+        140
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Signup webhook": {
+      "main": [
+        [
+          {
+            "node": "Read email and policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read email and policy": {
+      "main": [
+        [
+          {
+            "node": "Looks like an email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Looks like an email?": {
+      "main": [
+        [
+          {
+            "node": "Validate email on Apify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400 missing email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate email on Apify": {
+      "main": [
+        [
+          {
+            "node": "Decide accept or reject",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 200 fail open",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide accept or reject": {
+      "main": [
+        [
+          {
+            "node": "Accepted?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accepted?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 422 with reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "383965c0-9fe4-5182-87c1-6b93f955930f",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
